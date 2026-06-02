@@ -1,0 +1,4 @@
+name: CourierBundleAssignmentEvaluation
+case_file: official_large_seed301.txt
+timeout_seconds: 10
+penalty_per_missed_task: 100

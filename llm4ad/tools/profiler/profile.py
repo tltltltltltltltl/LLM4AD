@@ -32,6 +32,7 @@ from threading import Lock
 from datetime import datetime
 
 from ...base import Function
+from ...gui_archive import update_archive
 
 
 class ProfilerBase:
@@ -43,6 +44,8 @@ class ProfilerBase:
                  log_style: Literal['simple', 'complex'] = 'complex',
                  create_random_path=True,
                  num_objs=1,
+                 archive_dir: str | None = None,
+                 archive_top_k: int = 32,
                  **kwargs):
         """Base profiler for recording experimental results.
         Args:
@@ -69,6 +72,8 @@ class ProfilerBase:
         self._tot_evaluate_time = 0
 
         self._parameters = None
+        self._archive_dir = archive_dir
+        self._archive_top_k = int(archive_top_k)
         self._logger_txt = logging.getLogger('root')
 
         if create_random_path:
@@ -156,6 +161,18 @@ class ProfilerBase:
 
         with open(path, 'w') as json_file:
             json.dump(data, json_file, indent=4)
+
+        if record_type == 'history' and self._parameters is not None:
+            update_archive(
+                self._archive_dir,
+                self._parameters[1],
+                self._parameters[2],
+                self._log_dir,
+                function,
+                program,
+                sample_order=sample_order,
+                top_k=self._archive_top_k,
+            )
 
     def _record_and_print_verbose(self, function, program='', *, resume_mode=False):
         function_str = str(function).strip('\n')
@@ -261,6 +278,8 @@ class ProfilerBase:
         self._logger_txt.info(f'  - LLM: {llm.__class__.__name__}')
         for attr, value in llm.__dict__.items():
             if attr not in ['_functions']:
+                if 'key' in attr.lower():
+                    value = '***'
                 self._logger_txt.info(f'  - {attr}: {value}')
         self._logger_txt.info('====================================================================')
         self._logger_txt.info('Problem Parameters')

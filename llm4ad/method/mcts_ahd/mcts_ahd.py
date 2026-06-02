@@ -407,14 +407,14 @@ class MCTS_AHD:
 
     def run(self):
         mcts = MCTS('Root', self.alpha, self.lambda_0)
-        # do initialization
+        # do initialization unless a previous archive/resume path supplied a usable population
+        if not self._resume_mode or len(self._population.population) < self._selection_num:
+            # 1. first generate one solution as initialization
+            self._init_one_solution()
+            self._population.survival()
 
-        # 1. first generate one solution as initialization
-        self._init_one_solution()
-        self._population.survival()
-
-        # 2. expand root
-        self._iteratively_init_population_root()
+            # 2. expand root
+            self._iteratively_init_population_root()
 
         # 3. update mcts
         for indiv in self._population.population:

@@ -12,6 +12,7 @@
 **/samples*
 **/sample2pkl.py
 GUI/outputs
+GUI/llm_config.json
 **/wandb
 **/test
 **/gui_test.py

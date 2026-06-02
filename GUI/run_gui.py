@@ -29,6 +29,7 @@ import time
 from datetime import datetime
 import pytz
 import tkinter as tk
+from tkinter import messagebox
 from tkinter import ttk as tkttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib.pyplot as plt
@@ -41,6 +42,11 @@ import threading
 import ttkbootstrap as ttk
 import subprocess
 import yaml
+import signal
+import atexit
+import psutil
+import termios
+from json import JSONDecodeError
 
 ##########################################################
 
@@ -52,6 +58,12 @@ thread1 = None
 
 stop_thread = False
 have_stop_thread = False
+is_closing = False
+pending_exit_code = None
+event_loop_running = True
+exit_status = 0
+stdin_fd = None
+stdin_termios = None
 
 method_para_entry_list = []
 method_para_value_type_list = []
@@ -68,6 +80,7 @@ llm_para_entry_list = []
 llm_para_value_name_list = ['name', 'host', 'key', 'model']
 llm_para_default_value_list = ['HttpsApi', '', '', '']
 llm_para_placeholder_list = ['HttpsApi', 'api.bltcy.top', 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'gpt-4o-mini']
+llm_config_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'llm_config.json')
 
 default_method = 'eoh'
 default_problem = ['admissible_set', 'car_mountain', 'bactgrow']
@@ -172,6 +185,49 @@ def open_folder():
             os.startfile(log_dir)
         elif os.name == 'posix':  # Unix-like
             subprocess.run(['open', log_dir])
+
+
+##########################################################
+
+def load_llm_config():
+    try:
+        with open(llm_config_file, 'r', encoding='utf-8') as file:
+            data = json.load(file)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+    return {
+        name: str(data[name])
+        for name in llm_para_value_name_list
+        if name in data and data[name] is not None
+    }
+
+
+def save_llm_config(llm_para):
+    data = {
+        name: llm_para.get(name, '')
+        for name in llm_para_value_name_list
+    }
+    try:
+        with open(llm_config_file, 'w', encoding='utf-8') as file:
+            json.dump(data, file, indent=2)
+    except OSError as exc:
+        print(f'Failed to save LLM config: {exc}')
+
+
+def set_entry_value(entry, value):
+    entry.delete(0, 'end')
+    entry.configure(foreground=entry.default_fg_color)
+    entry.insert(0, str(value))
+    entry.have_content = bool(str(value))
+
+
+def get_entry_value(entry):
+    if entry.get() == entry.placeholder and str(entry['foreground']) == str(entry.placeholder_color):
+        return ''
+    return entry.get()
 
 
 ##########################################################
@@ -336,7 +392,7 @@ def on_plot_button_click():
     try:
 
         if not check_para():
-            tk.messagebox.showinfo("Warning", "Please configure the settings of LLM.")
+            messagebox.showinfo("Warning", "Please configure the settings of LLM.")
             return
 
         llm_para, method_para, problem_para, profiler_para = return_para()
@@ -362,7 +418,7 @@ def on_plot_button_click():
 
 def check_para():
     for i in llm_para_entry_list[1:]:
-        if not i.have_content:
+        if not get_entry_value(i):
             return False
     return True
 
@@ -376,7 +432,9 @@ def return_para():
     ####################
 
     for i in range(len(llm_para_entry_list)):
-        llm_para[llm_para_value_name_list[i]] = llm_para_entry_list[i].get()
+        llm_para[llm_para_value_name_list[i]] = get_entry_value(llm_para_entry_list[i])
+
+    save_llm_config(llm_para)
 
     for i in range(len(method_para_entry_list)):
         method_para[method_para_value_name_list[i]] = method_para_entry_list[i].get()
@@ -392,24 +450,40 @@ def return_para():
 
     ####################
 
-    profiler_para['name'] = 'ProfilerBase'
-
     temp_str1 = problem_para['name']
     temp_str2 = method_para['name']
+    profiler_para['name'] = get_profiler_name(temp_str2)
     process_start_time = datetime.now(pytz.timezone("Asia/Shanghai"))
     b = os.path.abspath('..')
     log_folder = b + '/GUI/logs/' + process_start_time.strftime(
         "%Y%m%d_%H%M%S") + f'_{temp_str1}' + f'_{temp_str2}'
     profiler_para['log_dir'] = log_folder
+    profiler_para['archive_dir'] = b + '/GUI/topk_archive'
+    profiler_para['archive_top_k'] = 32
+    profiler_para['archive_seed_k'] = max(1, min(8, method_para.get('pop_size', 8)))
 
     ####################
 
-    print(llm_para)
+    masked_llm_para = dict(llm_para)
+    if masked_llm_para.get('key'):
+        masked_llm_para['key'] = '***'
+    print(masked_llm_para)
     print(method_para)
     print(problem_para)
     print(profiler_para)
 
     return llm_para, method_para, problem_para, profiler_para
+
+
+def get_profiler_name(method_name):
+    profiler_by_method = {
+        'EoH': 'EoHProfiler',
+        'ReEvo': 'ReEvoProfiler',
+        'MCTS_AHD': 'MAProfiler',
+        'HillClimb': 'HillClimbProfiler',
+        'RandSample': 'RandSampleProfiler',
+    }
+    return profiler_by_method.get(method_name, 'ProfilerBase')
 
 ######################################################################
 
@@ -468,6 +542,44 @@ def init_fig(max_sample_nums):
     canvas = FigureCanvasTkAgg(figures, master=plot_frame)
     canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
+# Queue for thread-safe GUI updates from polling thread to main thread
+import queue
+_gui_queue = queue.Queue()
+
+def _process_gui_queue():
+    if is_closing:
+        return
+    """Called periodically on the main thread to process pending GUI updates."""
+    try:
+        while True:
+            action, args = _gui_queue.get_nowait()
+            if action == 'update_display':
+                index, log_dir, max_sample_nums = args
+                try:
+                    fig, alg, best_obj = plot_fig(index, log_dir, max_sample_nums)
+                except Exception as exc:
+                    print(f'Failed to read or plot sample {index}: {exc}', flush=True)
+                    continue
+                display_plot(index - 1)
+                if alg is not None:
+                    display_alg(alg)
+                objective_label['text'] = f'Current best objective:{best_obj}'
+            elif action == 'set_state':
+                right_frame_label['text'] = args[0]
+            elif action == 'show_error':
+                messagebox.showerror("Error", "Except Error. Please check the terminal.")
+                right_frame_label['text'] = 'Error'
+            elif action == 'buttons_idle':
+                plot_button['state'] = tk.NORMAL
+                stop_button['state'] = tk.DISABLED
+            elif action == 'stop_button_disabled':
+                stop_button['state'] = tk.DISABLED
+    except queue.Empty:
+        pass
+    if not is_closing:
+        root.after(100, _process_gui_queue)
+
+
 def get_results(log_dir, max_sample_nums):
     global figures
     global stop_thread
@@ -478,27 +590,18 @@ def get_results(log_dir, max_sample_nums):
         time.sleep(0.5)
         new = check(index, log_dir)
         if new:
-            try:
-                fig, alg, best_obj = plot_fig(index, log_dir, max_sample_nums)
-            except:
-                continue
-            display_plot(index - 1)
-            if alg is not None:
-                display_alg(alg)
-            objective_label['text'] = f'Current best objective:{best_obj}'
+            _gui_queue.put(('update_display', (index, log_dir, max_sample_nums)))
             index += 1
 
     if not stop_thread:
-        right_frame_label['text'] = 'Finished'
-        # doc_button['state'] = tk.NORMAL
+        _gui_queue.put(('set_state', ('Finished',)))
 
     if except_error():
-        tk.messagebox.showerror("Error", "Except Error. Please check the terminal.")
-        right_frame_label['text'] = 'Error'
+        _gui_queue.put(('show_error', ()))
 
     have_stop_thread = True
-    plot_button['state'] = tk.NORMAL
-    stop_button['state'] = tk.DISABLED
+    _gui_queue.put(('buttons_idle', ()))
+
 
 def plot_fig(index, log_dir, max_sample_nums):
     global figures
@@ -542,6 +645,7 @@ def plot_fig(index, log_dir, max_sample_nums):
         'size': 16
     }
 
+    ax.clear()
     figures.patch.set_facecolor('white')
     ax.set_facecolor('white')
 
@@ -590,11 +694,11 @@ def display_alg(alg):
 def except_error():
     global process1
     try:
-        if process1.exitcode == 1:
-            return True
-        else:
+        if process1 is None:
             return False
-    except:
+        exitcode = process1.exitcode
+        return exitcode is not None and exitcode != 0
+    except Exception:
         return False
 
 
@@ -608,41 +712,194 @@ def check(index, log_dir):
     file_name = log_dir + f'/samples/samples_{temp_var1*200+1}~{(temp_var1+1)*200}.json'
 
     if os.path.exists(file_name):
-        with open(file_name) as file:
-            data = json.load(file)
+        try:
+            with open(file_name) as file:
+                data = json.load(file)
+        except (OSError, JSONDecodeError):
+            return False
         if len(data) >= ((index-1) % 200)+1:
             return_value = True
     return return_value
 
 
+def collect_descendant_processes(root_pid):
+    try:
+        root_process = psutil.Process(root_pid)
+    except psutil.Error:
+        return []
+
+    try:
+        descendants = root_process.children(recursive=True)
+    except psutil.Error:
+        return []
+    return [proc for proc in descendants if proc.pid != os.getpid()]
+
+
+def terminate_processes(processes, grace_seconds=2.0):
+    unique_processes = []
+    seen = set()
+    for proc in processes:
+        if proc.pid in seen or proc.pid == os.getpid():
+            continue
+        seen.add(proc.pid)
+        unique_processes.append(proc)
+
+    for proc in unique_processes:
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            print(f'Failed to terminate process {proc.pid}: {exc}', flush=True)
+
+    _, alive = psutil.wait_procs(unique_processes, timeout=grace_seconds)
+    for proc in alive:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            print(f'Failed to kill process {proc.pid}: {exc}', flush=True)
+
+    if alive:
+        psutil.wait_procs(alive, timeout=1.0)
+
+
+def cleanup_child_processes():
+    processes = collect_descendant_processes(os.getpid())
+    if process1 is not None and process1.pid is not None:
+        try:
+            search_process = psutil.Process(process1.pid)
+            processes.extend(search_process.children(recursive=True))
+            processes.append(search_process)
+        except psutil.Error:
+            pass
+    terminate_processes(processes)
+
+
 def stop_run_thread():
-    thread_stop = threading.Thread(target=stop_run)
+    thread_stop = threading.Thread(target=stop_run, daemon=True)
     thread_stop.start()
 
-def stop_run():
+def stop_run(wait_for_result_thread=True):
     global stop_thread
     global process1
+    global thread1
     global have_stop_thread
 
+    on_main = threading.current_thread() is threading.main_thread()
+
     # doc_button['state'] = tk.DISABLED
-    stop_button['state'] = tk.DISABLED
+    if not is_closing:
+        if on_main:
+            stop_button['state'] = tk.DISABLED
+        else:
+            _gui_queue.put(('stop_button_disabled', ()))
     stop_thread = True
-    if process1 is not None:
-        if process1.is_alive():
-            try:
-                process1.terminate()
-            except:
-                pass
-    while (thread1 is not None) and (have_stop_thread is False):
+    cleanup_child_processes()
+    deadline = time.time() + 5.0
+    while (
+        wait_for_result_thread
+        and thread1 is not None
+        and have_stop_thread is False
+        and time.time() < deadline
+    ):
         time.sleep(0.5)
         _ = 'stop'
-    plot_button['state'] = tk.NORMAL
+    if not is_closing:
+        if on_main:
+            plot_button['state'] = tk.NORMAL
+            stop_button['state'] = tk.DISABLED
+        else:
+            _gui_queue.put(('buttons_idle', ()))
+    process1 = None
+    thread1 = None
 
 
-def exit_run():
-    stop_run_thread()
-    root.destroy()
-    sys.exit(0)
+def exit_run(exit_code=0):
+    global is_closing
+    global event_loop_running
+    global exit_status
+    is_closing = True
+    exit_status = exit_code
+    stop_run(wait_for_result_thread=False)
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    event_loop_running = False
+
+
+def handle_exit_signal(signum, frame):
+    global pending_exit_code
+    pending_exit_code = 128 + signum
+
+
+def restore_stdin():
+    if stdin_fd is not None and stdin_termios is not None:
+        try:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, stdin_termios)
+        except termios.error:
+            pass
+
+
+def start_terminal_interrupt_watcher():
+    global stdin_fd
+    global stdin_termios
+
+    if not sys.stdin.isatty():
+        signal.signal(signal.SIGINT, handle_exit_signal)
+        signal.signal(signal.SIGTERM, handle_exit_signal)
+        return
+
+    stdin_fd = sys.stdin.fileno()
+    stdin_termios = termios.tcgetattr(stdin_fd)
+    new_termios = list(stdin_termios)
+    new_termios[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)
+    new_termios[6][termios.VMIN] = 1
+    new_termios[6][termios.VTIME] = 0
+    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, new_termios)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, handle_exit_signal)
+
+    def wait_for_ctrl_c():
+        while True:
+            try:
+                char = os.read(stdin_fd, 1)
+            except OSError:
+                return
+            if char == b'\x03':
+                handle_exit_signal(signal.SIGINT, None)
+                return
+
+    signal_thread = threading.Thread(target=wait_for_ctrl_c, daemon=True)
+    signal_thread.start()
+
+
+def poll_exit_signal():
+    if pending_exit_code is not None:
+        exit_run(pending_exit_code)
+        return
+    if is_closing:
+        return
+    if not is_closing:
+        root.after(100, poll_exit_signal)
+
+
+def run_tk_event_loop():
+    global event_loop_running
+    try:
+        while event_loop_running:
+            root.update()
+            time.sleep(0.05)
+    except tk.TclError:
+        pass
+    return exit_status
+
+
+atexit.register(cleanup_child_processes)
+atexit.register(restore_stdin)
+start_terminal_interrupt_watcher()
 
 
 ###############################################################################
@@ -712,13 +969,14 @@ if __name__ == '__main__':
     with_default_parameter = False
     if with_default_parameter:
         for i in range(len(llm_para_value_name_list)):
-            llm_para_entry_list[i].delete(0, 'end')
-            llm_para_entry_list[i].configure(foreground=llm_para_entry_list[i].default_fg_color)
-            llm_para_entry_list[i].insert(0, str(llm_para_default_value_list[i]))
+            set_entry_value(llm_para_entry_list[i], llm_para_default_value_list[i])
     else:
-        llm_para_entry_list[0].delete(0, 'end')
-        llm_para_entry_list[0].configure(foreground=llm_para_entry_list[0].default_fg_color)
-        llm_para_entry_list[0].insert(0, str(llm_para_default_value_list[0]))
+        set_entry_value(llm_para_entry_list[0], llm_para_default_value_list[0])
+
+    saved_llm_config = load_llm_config()
+    for i, name in enumerate(llm_para_value_name_list):
+        if saved_llm_config.get(name):
+            set_entry_value(llm_para_entry_list[i], saved_llm_config[name])
 
     ############
 
@@ -821,6 +1079,9 @@ if __name__ == '__main__':
 
     ##########################################################
 
-    root.mainloop()
+    # Start the main-thread queue processor before entering the event loop
+    root.after(100, _process_gui_queue)
+    root.after(100, poll_exit_signal)
+    sys.exit(run_tk_event_loop())
 
     ##########################################################

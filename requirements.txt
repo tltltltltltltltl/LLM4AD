@@ -8,6 +8,7 @@ wandb
 pytz
 pandas
 pymoo
+psutil
 matplotlib
 ttkbootstrap
 codebleu

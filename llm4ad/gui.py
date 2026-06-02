@@ -20,17 +20,72 @@
 import os
 import sys
 from datetime import datetime
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) # Add repo root to path to find llm4ad package
 
 import pytz
 import inspect
 import llm4ad
+import psutil
+from llm4ad.gui_archive import warm_start_method_from_archive
 
 
 # Dynamically import all usable classes from the 'llm4ad' package
 for module in [llm4ad.tools.llm, llm4ad.tools.profiler, llm4ad.task, llm4ad.method]:
     globals().update({name: obj for name, obj in vars(module).items() if inspect.isclass(obj)})
+
+# The package-level dynamic import intentionally ignores modules that fail to import.
+# GUI method/profiler lookup is clearer if the common search profilers are explicitly
+# exposed when the runtime environment has the required dependencies installed.
+try:
+    from llm4ad.tools.profiler import ProfilerBase
+    from llm4ad.method.eoh import EoHProfiler
+    from llm4ad.method.reevo import ReEvoProfiler
+    from llm4ad.method.mcts_ahd import MAProfiler
+    from llm4ad.method.hillclimb import HillClimbProfiler
+    from llm4ad.method.randsample import RandSampleProfiler
+except (ImportError, ModuleNotFoundError):
+    pass
+
+
+def _terminate_descendants():
+    try:
+        current = psutil.Process(os.getpid())
+        children = current.children(recursive=True)
+    except psutil.Error:
+        return
+
+    for child in children:
+        try:
+            child.terminate()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(children, timeout=2.0)
+    for child in alive:
+        try:
+            child.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error:
+            pass
+
+
+def _start_parent_watchdog(parent_pid: int):
+    if parent_pid <= 1:
+        return
+
+    def watch_parent():
+        while True:
+            time.sleep(1.0)
+            if os.getppid() != parent_pid or not psutil.pid_exists(parent_pid):
+                _terminate_descendants()
+                os._exit(1)
+
+    threading.Thread(target=watch_parent, daemon=True).start()
 
 
 def main_gui(llm: dict,
@@ -81,14 +136,20 @@ def main_gui(llm: dict,
         main_gui(llm_config, method_config, evaluation_config, profiler_config)
         """
 
+    _start_parent_watchdog(os.getppid())
+
     profiler_case = globals()[profiler['name']]
     llm_case = globals()[llm['name']]
     method_case = globals()[method['name']]
     eval_case = globals()[evaluation['name']]
 
+    profiler_params = {key: value for key, value in profiler.items() if key not in ['name']}
     profiler = profiler_case(evaluation_name=evaluation['name'],
                              method_name=method['name'],
-                             log_dir=profiler['log_dir'], log_style='complex',create_random_path=False, final_log_dir=profiler['log_dir'])
+                             log_style='complex',
+                             create_random_path=False,
+                             final_log_dir=profiler_params.get('log_dir'),
+                             **profiler_params)
 
     llm.pop('name')
 
@@ -103,6 +164,17 @@ def main_gui(llm: dict,
                               profiler=profiler,
                               evaluation=eval_case,
                               **method_params)
+    seed_count = warm_start_method_from_archive(
+        method_case,
+        eval_case,
+        profiler_params.get('archive_dir'),
+        seed_k=profiler_params.get('archive_seed_k', 8),
+    )
+    if seed_count:
+        print(
+            f'Warm started {method["name"]} with {seed_count} archived algorithms.',
+            flush=True,
+        )
     method_case.run()
 
 

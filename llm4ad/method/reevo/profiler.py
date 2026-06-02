@@ -12,6 +12,7 @@ except:
 
 from .population import Population
 from ...base import Function
+from ...gui_archive import update_archive
 from ...tools.profiler import TensorboardProfiler, ProfilerBase, WandBProfiler
 
 
@@ -103,6 +104,18 @@ class ReEvoProfiler(ProfilerBase):
 
         with open(path, 'w') as json_file:
             json.dump(data, json_file, indent=4)
+
+        if record_type == 'history' and self._parameters is not None:
+            update_archive(
+                self._archive_dir,
+                self._parameters[1],
+                self._parameters[2],
+                self._log_dir,
+                function,
+                program,
+                sample_order=sample_order,
+                top_k=self._archive_top_k,
+            )
 
 
 class ReEvoTensorboardProfiler(TensorboardProfiler, ReEvoProfiler):
